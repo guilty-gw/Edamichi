@@ -2,6 +2,8 @@
 
 <a href="FEATURES.md">日本語</a> | <b>English</b>  ·  [Back to README](../README.en.md)
 
+This list describes the Windows version. Most features are also available in the Linux and Mac versions (experimental); for the differences, see [Linux version](DEVELOPMENT.en.md#linux-version-experimental) in the developer guide.
+
 | Area | Features |
 |---|---|
 | History (all commits) | Graph with colored lanes for every branch, branch / tag badges, commit search (Ctrl+F filters the list, × / Esc clears), commit details, changed files and diff (click an author to filter by them; click «<…>» to reveal the email). Absolute dates in the list; click the date in the details to toggle relative / absolute |
@@ -28,12 +30,12 @@
 | New repositories | Opening a folder that is not a Git repository offers **git init**. **.gitignore is created from the official GitHub templates (github/gitignore) chosen by what the folder contains**. **Remote setup**: create a repository on GitHub with gh / pick an existing one / enter a URL. **Remote management**: change URLs (including a separate push URL), rename, remove. Passwords and tokens in URLs are masked |
 | Checkout | Double-click a commit to check out its branch (choose if there are several; create a tracking branch for remote-only ones). If local changes block switching, choose stash first / stash and re-apply after switching / discard |
 | Tabs | Integrated into the title bar. Drag empty space to move the window, right-click for the system menu. Reorder by dragging, 「+」 / Ctrl+T for a new tab. **Tab groups** (right-click a tab → add to a new group, name and 9 colors, click the label to collapse, drag tabs in and out; restored next time) |
-| Settings | Pages on the left (Appearance / Repository folders / Fetch and pull / Input / Merge and rebase / GitHub / Tools and more). Language (English / Japanese), theme (dark / light, with previews), where the commit box goes in Local changes (below the diff / below the file list), how changed files are listed, whether the quick launch box is shown in the title bar, and more. In the Japanese UI you can also choose whether Git terms are shown in English or katakana |
+| Settings | Pages on the left (Appearance / Repository folders / Fetch and pull / Input / Merge and rebase / GitHub / Tools and more). Language (English / Japanese; on first launch, Japanese if the OS is set to Japanese, English otherwise), theme (dark / light, with previews), where the commit box goes in Local changes (below the diff / below the file list), how changed files are listed, whether the quick launch box is shown in the title bar, and more. In the Japanese UI you can also choose whether Git terms are shown in English or katakana |
 | Repository folders | Register the folders where you keep repositories (several are fine; 「フォルダを追加…」 on the new tab or in settings). Edamichi looks for Git repositories up to 4 levels deep and **shows them as a folder tree on the new tab** (filter by name, double-click / Enter to open, right-click for Explorer, rescan and remove). The last results appear immediately while it rescans in the background |
 | Quick launch | Ctrl+P. Search and run branch switching, remote branches, merge / rebase, commands, commits, tags, tabs, recent repositories and repositories in your repository folders from one box. Start with `>` for commands only. The box in the title bar can be hidden in settings (Ctrl+P still works) |
 | External editor | If VS Code is installed, the file context menu offers "Open in VS Code" and "Open in VS Code (folder)". Choose it in Settings → Tools and more → Diff editor to get a "Show diff in VS Code" button next to Unified / Split |
 | Errors | Failures are shown in red in the status bar. Common ones are explained in plain words with details and a fix button (e.g. push rejected → pull; changes would be overwritten → stash) |
-| Tool check | At startup, checks for git, the GitHub CLI (gh) and the WebView2 runtime, and shows an install guide (winget commands, download pages) for anything missing |
+| Tool check (Windows only) | At startup, checks for git, the GitHub CLI (gh) and the WebView2 runtime, and shows an install guide (winget commands, download pages) for anything missing |
 | Other | Icons on right-click menu items, stash, merge / rebase in progress banners (continue / abort), clone, open in Explorer / terminal / browser, open folders by drag and drop, automatic detection of file changes, restore the previous tabs, collapsible sidebar (Ctrl+B) |
 
 Japanese file names, Japanese commit messages and diffs of Shift-JIS files are supported.
