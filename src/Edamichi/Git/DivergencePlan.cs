@@ -73,7 +73,7 @@ public sealed class DivergencePlan
             (DivergenceAction.Replant, L("3. 選んだコミットだけをリモートの上に載せ直す"),
                 L("ブランチをリモートと同じ状態にしてから、左で選んだ手元のコミットだけをチェリーピックします。")),
             (DivergenceAction.MatchRemote, L("4. リモートに合わせる"),
-                L("手元のブランチをリモートと同じ状態にします (git reset --hard)。手元だけのコミットはスタッシュの「Edamichi 退避」に残ります。")),
+                L("手元のブランチをリモートと同じ状態にします (git reset --keep)。手元だけのコミットはスタッシュの「Edamichi 退避」に残ります。作業ツリーの変更は残りますが、ステージは外れます。")),
             (DivergenceAction.ForcePush, L("5. 手元の内容でリモートを上書き"),
                 L("リモートのブランチを手元と同じ状態にします (強制プッシュ)。確認した後に誰かがプッシュしていた場合は止まります。")),
             (DivergenceAction.TakeRemoteThenForce, L("6. リモートの新しいコミットを取り込んでから上書き"),
@@ -130,12 +130,12 @@ public sealed class DivergencePlan
                 list.Add(new[] { "rebase", i.Upstream });
                 break;
             case DivergenceAction.Replant:
-                list.Add(new[] { "reset", "--hard", i.Upstream });
+                list.Add(ResetToUpstream);
                 var sel = SelectedLocalOldestFirst;
                 if (sel.Count > 0) list.Add(new[] { "cherry-pick" }.Concat(sel).ToArray());
                 break;
             case DivergenceAction.MatchRemote:
-                list.Add(new[] { "reset", "--hard", i.Upstream });
+                list.Add(ResetToUpstream);
                 break;
             case DivergenceAction.ForcePush:
                 list.Add(GitRepo.ForcePushArgs(i.Remote, i.LocalBranch, i.RemoteBranch, i.UpstreamSha));
@@ -150,16 +150,31 @@ public sealed class DivergencePlan
         return list;
     }
 
+    /// <summary>--no-recurse-submodules: 設定 (submodule.recurse) によっては、サブモジュールの中のコミットしていない変更まで消すため。</summary>
+    private string[] ResetToUpstream => new[] { "reset", "--keep", "--no-recurse-submodules", Info.Upstream };
+
+    /// <summary>
+    /// ブランチを指定した reset --keep が、コミットしていない変更とぶつかって止まった。
+    /// merge --abort なども同じ文で止まるが (HEAD か SHA に戻すので見分けられる)、コンフリクト中はスタッシュできないので、同じ説明は出さない。
+    /// </summary>
+    public static bool IsKeepBlocked(string output) => System.Text.RegularExpressions.Regex.IsMatch(output,
+        @"not uptodate\. Cannot merge[\s\S]*Could not reset index file to revision '(?!HEAD'|[0-9a-f]{40,}')");
+
     // ---- 実行
 
     /// <summary>作った退避 (スタッシュ) の SHA。</summary>
     public string? BackupSha { get; private set; }
-    /// <summary>一時的にスタッシュした変更を、まだ戻していない (途中で止まった)。</summary>
-    public bool StillStashed { get; private set; }
+    /// <summary>一時的にスタッシュして、まだ戻していない変更 (途中で止まった) の SHA。</summary>
+    public string? PendingStash { get; private set; }
+    public bool StillStashed => PendingStash != null;
     public bool Pushed { get; private set; }
 
     public async Task ExecuteAsync(GitRepo repo)
     {
+        // 画面を開いている間に、ターミナルなどで変わることがある。そのまま進めると、別のブランチやコミットを書き換える
+        // (未解決のファイルがあっても、強制プッシュはできる)
+        if ((await repo.GetHeadStatusAsync()) with { HasConflicts = false } != new HeadStatus(Info.LocalBranch, Info.LocalSha, RepoState.Normal, false))
+            throw new InvalidOperationException(Terms.T(L("確認したあとにブランチの状態が変わったため、何もせずに中止しました。「分岐を解決」を開き直してください")));
         if (Backup) BackupSha = await repo.CreateBackupStashAsync(Info.LocalBranch, Info.LocalSha, L("分岐の解決の前"));
         foreach (var c in BuildCommands())
         {
@@ -169,20 +184,33 @@ public sealed class DivergencePlan
                 // そのまま pop すると、前からあった別のスタッシュや直前の「Edamichi 退避」を取り出して消してしまう
                 var before = await repo.StashTopAsync();
                 await repo.ExecAsync(c);
-                StillStashed = await repo.StashTopAsync() != before;
+                var top = await repo.StashTopAsync();
+                PendingStash = top != before ? top : null;
                 continue;
             }
             if (c[0] == "stash" && c[1] == "pop")
             {
-                if (!StillStashed) continue;
-                await repo.ExecAsync(c);
-                StillStashed = false;
+                if (PendingStash is not { } mine) continue;
+                await repo.StashPopByShaAsync(mine);
+                PendingStash = null;
                 continue;
             }
+            if (c[0] == "reset") await repo.RefreshIndexAsync();
             await repo.ExecAsync(c);
             if (c[0] == "push") Pushed = true;
         }
     }
+
+    /// <summary>「元に戻す」(GitRepo.UndoToBackupAsync) の確認の文。いまの状態によって、残るものと失われるものが違う。</summary>
+    public static string UndoText(HeadStatus now) =>
+        L($"現在のブランチ ({now.Branch ?? "HEAD"}) を、退避したときの状態に戻します。そのあとのコミットは、ブランチから外れます。") + "\n" +
+        (now.State != RepoState.Normal ? L("途中の操作は中止し、そこで行った編集は失われます。スタッシュは残ります。")
+         : now.HasConflicts ? L("コンフリクトが残っているため、コミットしていない変更は失われます。スタッシュは残ります。")
+         : L("コミットしていない変更は、いったんスタッシュしてから戻します (ステージは外れます)。"));
+
+    /// <summary>お知らせの「元に戻す」を押したときに、解決したブランチを開いていない。</summary>
+    public string UndoElsewhereText =>
+        L($"開いているブランチが {Info.LocalBranch} ではないため、何もせずに中止しました。{Info.LocalBranch} に切り替えてから、スタッシュの「Edamichi 退避」を右クリックして戻してください。");
 
     /// <summary>終わったときのお知らせ。</summary>
     public string DoneText => Action switch

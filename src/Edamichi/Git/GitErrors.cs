@@ -26,8 +26,12 @@ public static class GitErrors
             return L("使用中のファイルを消せませんでした。そのファイルを使っているアプリを閉じてからやり直してください");
         if (Has("would be overwritten"))
             return L("コミットしていない変更が上書きされるため中止しました。スタッシュかコミットしてください");
+        if (DivergencePlan.IsKeepBlocked(output))
+            return L("コミットしていない変更が上書きされるため中止しました。スタッシュかコミットしてください");
         if (Has("cannot pull with rebase") || Has("cannot rebase: You have unstaged changes") || Has("Your index contains uncommitted changes"))
             return L("コミットしていない変更があるため、リベースを始められませんでした。スタッシュかコミットしてください");
+        if (Has("could not restore untracked files from stash"))
+            return L("同じ名前のファイルがあるため、スタッシュの未追跡のファイルを戻せませんでした。中身はスタッシュに残っています");
         if (Has("has no upstream branch") || Has("no tracking information"))
             return L("上流ブランチが設定されていません");
         if (Has("CONFLICT") || Has("could not apply"))
