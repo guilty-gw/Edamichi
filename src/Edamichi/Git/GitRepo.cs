@@ -80,11 +80,16 @@ public sealed partial class GitRepo
     {
         path = WslPath.ResolveDrive(path);
         if (!await Task.Run(() => Directory.Exists(path))) return null;   // WSL が止まっていると起動を待つので、UI のスレッドで調べない
-        var r = await GitRunner.RunAsync(path, new[] { "rev-parse", "--show-toplevel", "--absolute-git-dir" });
+        // safe.bareRepository: 中のフォルダが bare リポジトリの形をしていても、そこをリポジトリとして開かない (その設定に書かれたコマンドが動くため)
+        var r = await GitRunner.RunAsync(path, new[] { "-c", "safe.bareRepository=explicit", "rev-parse", "--show-toplevel", "--absolute-git-dir" });
         if (!r.Ok) return null;
         var lines = r.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (lines.Length < 2) return null;
-        return new GitRepo(WslPath.FromGit(lines[0], path), WslPath.FromGit(lines[1], path));
+        var root = WslPath.FromGit(lines[0], path);
+        // この設定のない git (2.38 より前) では、見つけた場所の名前が .git でなく、ルートにも .git がなければ、そういうフォルダとみなす
+        // (.git という名前のものは、クローンでは届かない。場所を GIT_DIR で渡されているときは、なくてよい)
+        if (Environment.GetEnvironmentVariable("GIT_DIR") == null && System.IO.Path.GetFileName(lines[1]) != ".git" && !await Task.Run(() => System.IO.Path.Exists(System.IO.Path.Combine(root, ".git")))) return null;
+        return new GitRepo(root, WslPath.FromGit(lines[1], path));
     }
 
     /// <summary>
@@ -95,17 +100,31 @@ public sealed partial class GitRepo
     {
         path = WslPath.ResolveDrive(path);
         if (WslPath.Parse(path) is not { } wsl) return null;
-        var r = await GitRunner.RunAsync(path, new[] { "rev-parse", "--absolute-git-dir" });
-        if (r.Ok || r.Stderr.Contains("not a git repository (or any", StringComparison.Ordinal)) return null;
+        var r = await GitRunner.RunAsync(path, new[] { "-c", "safe.bareRepository=explicit", "rev-parse", "--absolute-git-dir" });
+        if (CanOfferInit(r)) return null;
         return r.ExitCode == WslGit.NotInstalled
             ? L($"WSL ({wsl.Distro}) の中に git がありません。WSL の中のリポジトリは WSL の git で扱うので、WSL の中にインストールしてください (Ubuntu なら sudo apt install git)。")
             : r.Message;
     }
 
+    /// <summary>
+    /// 開けなかったフォルダが、リポジトリではない (か、作業フォルダのない bare リポジトリ) だけか。初期化を提案してよい。
+    /// r は rev-parse --absolute-git-dir の結果。
+    /// </summary>
+    public static bool CanOfferInit(GitResult r) =>
+        r.Ok || r.Stderr.Contains("not a git repository (or any", StringComparison.Ordinal)
+        || r.Stderr.Contains("cannot use bare repository", StringComparison.Ordinal);
+
     // ------------------------------------------------------------------ 実行
 
     public async Task<GitResult> RunAsync(params string[] args) => await RunCoreAsync(args, null, quiet: false);
     private Task<GitResult> QueryAsync(params string[] args) => RunCoreAsync(args, null, quiet: true);
+
+    /// <summary>
+    /// コミットの差分用: .gitattributes を、作業フォルダではなくコミット rev から読ませる (git 2.41 から。古い git は無視する)。
+    /// Windows では、コミットの中のフォルダの名前が共有フォルダの形 (\\server\share) だと、作業フォルダを探すだけで接続するため。
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> AttributesFrom(string rev) => new Dictionary<string, string> { ["GIT_ATTR_SOURCE"] = rev };
 
     /// <summary>
     /// 終了コードで答えが返るコマンド (失敗としてステータスバーに出さない)。
@@ -145,11 +164,11 @@ public sealed partial class GitRepo
         return r.Ok && r.Stdout.Trim().Length > 0;
     }
 
-    private async Task<GitResult> RunCoreAsync(string[] args, byte[]? stdin, bool quiet)
+    private async Task<GitResult> RunCoreAsync(string[] args, byte[]? stdin, bool quiet, IReadOnlyDictionary<string, string>? env = null)
     {
         var display = GitRunner.Display(args);
         if (!quiet) CommandStarted?.Invoke(display);
-        var r = await GitRunner.RunAsync(Root, WithConfig(args), stdin);
+        var r = await GitRunner.RunAsync(Root, WithConfig(args), stdin, env: env);
         if (!quiet || !r.Ok) CommandFinished?.Invoke(display, r);
         return r;
     }
@@ -445,7 +464,7 @@ public sealed partial class GitRepo
 
     private async Task<List<FileItem>> GetDiffFilesAsync(string from, string to)
     {
-        var r = await QueryAsync("diff", "--name-status", "-z", "-M", from, to);
+        var r = await RunCoreAsync(new[] { "diff", "--name-status", "-z", "-M", from, to }, null, quiet: true, AttributesFrom(to));
         var list = new List<FileItem>();
         if (!r.Ok) return list;
         var parts = r.Stdout.Split('\0');
@@ -473,9 +492,13 @@ public sealed partial class GitRepo
         var args = new List<string> { "diff", "--no-color", "--no-ext-diff", "-M", "-U3", parent ?? EmptyTree, sha, "--" };
         if (file.OrigPath != null) args.Add(Lit(file.OrigPath));
         args.Add(Lit(file.Path));
-        var r = await QueryAsync(args.ToArray());
+        // ふつうの名前なら、これまでどおり作業フォルダの .gitattributes (あとから足した -diff や textconv も) に従う
+        var r = await RunCoreAsync(args.ToArray(), null, quiet: true, MayBeShare(file) ? AttributesFrom(sha) : null);
         return r.StdoutBytes;
     }
+
+    /// <summary>名前が、Windows では共有フォルダの形 (\\server\share・//server/share) になりうるか。</summary>
+    private static bool MayBeShare(FileItem file) => new[] { file.Path, file.OrigPath }.Any(p => p != null && (p.Contains('\\') || p.StartsWith('/')));
 
     public async Task<string> GetCommitMessageAsync(string rev)
     {
@@ -496,18 +519,72 @@ public sealed partial class GitRepo
             : await QueryAsync("-c", "core.quotepath=false", "ls-tree", "-r", "-z", "--name-only", rev);
         if (!r.Ok) return new List<string>();
         var files = r.Stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries).Distinct().ToList();
-        if (rev == null) files.RemoveAll(f => !File.Exists(System.IO.Path.Combine(Root, f)));   // 削除してまだコミットしていないもの
+        if (rev == null) files.RemoveAll(f => !File.Exists(PathInside(Root, f)));   // 削除してまだコミットしていないもの (と、リポジトリの外を指す名前)
         return files;
     }
 
-    /// <summary>ファイルの中身 (rev が null なら作業フォルダのファイル)。読めなければ null。大きすぎるものは先頭の maxBytes だけ。</summary>
+    /// <summary>リポジトリの中のファイルのフルパス。外を指すもの (絶対パス・共有フォルダ・.. で外に出るもの) は null。外のパスには触らない。</summary>
+    public static string? PathInside(string root, string path)
+    {
+        if (System.IO.Path.IsPathRooted(path)) return null;   // Windows の GetFullPath は、~ を含むパスを実際に調べることがあるので先に除く
+        var full = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, path));
+        return full.StartsWith(RootPrefix(root), PathComparison) ? full : null;
+    }
+
+    private static readonly char[] Separators = { System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar };
+    private static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    private static string RootPrefix(string root) => System.IO.Path.GetFullPath(root).TrimEnd(Separators) + System.IO.Path.DirectorySeparatorChar;
+
+    /// <summary>
+    /// リンク (シンボリックリンクなど) をたどった先のフルパス。途中で一度でもリポジトリの外を指せば null。
+    /// 共有フォルダを指すリンクは、たどるだけで Windows が接続するので、上の階層から 1 つずつ、リンク先を文字列で確かめて進む。
+    /// </summary>
+    private static string? ResolveInside(string root, string path)
+    {
+        if (System.IO.Path.IsPathRooted(path)) return null;
+        var prefix = RootPrefix(root);
+        var rest = path.Split(Separators).ToList();
+        var done = new List<string>();
+        int links = 0;
+        while (rest.Count > 0)
+        {
+            var name = rest[0];
+            rest.RemoveAt(0);
+            if (name is "" or ".") continue;
+            if (name == "..")
+            {
+                if (done.Count == 0) return null;
+                done.RemoveAt(done.Count - 1);
+                continue;
+            }
+            if (new FileInfo(prefix + string.Join(System.IO.Path.DirectorySeparatorChar, done.Append(name))).LinkTarget is not { } target)
+            {
+                done.Add(name);
+                continue;
+            }
+            if (++links > 40) return null;   // 循環するリンク (上限は Linux と同じ)
+            if (System.IO.Path.IsPathRooted(target))
+            {
+                if (!target.StartsWith(prefix, PathComparison)) return null;
+                target = target[prefix.Length..];
+                done.Clear();
+            }
+            rest.InsertRange(0, target.Split(Separators));
+        }
+        return PathInside(root, string.Join(System.IO.Path.DirectorySeparatorChar, done));
+    }
+
+    /// <summary>
+    /// ファイルの中身 (rev が null なら作業フォルダのファイル)。読めなければ null。大きすぎるものは先頭の maxBytes だけ。
+    /// プレビューするページが指すパスも来るので、リポジトリの外は読まない。
+    /// </summary>
     public async Task<(byte[] Bytes, long Size)?> ReadFileAsync(string? rev, string path, int maxBytes = 2 * 1024 * 1024)
     {
         if (rev == null)
         {
             try
             {
-                var full = System.IO.Path.Combine(Root, path.Replace('/', System.IO.Path.DirectorySeparatorChar));
+                if (ResolveInside(Root, path) is not { } full) return null;
                 var size = new FileInfo(full).Length;
                 await using var fs = File.OpenRead(full);
                 var buf = new byte[(int)Math.Min(size, maxBytes)];
@@ -517,6 +594,8 @@ public sealed partial class GitRepo
             }
             catch { return null; }
         }
+        // git show は、コミットにないパスがディスクにあるかを調べる。Windows では、共有フォルダの形だとそれだけで接続するので渡さない
+        if (path.StartsWith(System.IO.Path.DirectorySeparatorChar) || path.StartsWith(System.IO.Path.AltDirectorySeparatorChar)) return null;
         // プレビューが存在しないファイル (favicon.ico や壊れたリンク) を読みに来ることがあるので、失敗してもエラー表示しない
         var r = await ProbeAsync("show", $"{rev}:{path}");
         if (!r.Ok) return null;
@@ -552,8 +631,8 @@ public sealed partial class GitRepo
     {
         // 利用者の設定 (diff.noprefix・diff.suppressBlankEmpty など) で形が変わると、別のファイルに当たったり、当てられなかったりする。
         // --full-index: 短い SHA の桁数はオブジェクトが増えると変わり、中身が同じでも「変わった」ことになる
-        Task<GitResult> Diff(IEnumerable<string> args) => ProbeAsync(
-            new[] { "-c", "diff.suppressBlankEmpty=false", "diff", "--src-prefix=a/", "--dst-prefix=b/", "--full-index", "--no-color", "--no-ext-diff" }.Concat(args).ToArray());
+        Task<GitResult> Diff(IEnumerable<string> args, IReadOnlyDictionary<string, string>? env = null) => GitRunner.RunAsync(Root, WithConfig(
+            new[] { "-c", "diff.suppressBlankEmpty=false", "diff", "--src-prefix=a/", "--dst-prefix=b/", "--full-index", "--no-color", "--no-ext-diff" }.Concat(args).ToArray()), env: env);
         GitResult r;
         if (file.Untracked)
         {
@@ -567,7 +646,10 @@ public sealed partial class GitRepo
             var args = file.Staged ? new List<string> { "--cached", "-M", "-U3", "--" } : new List<string> { "-U3", "--" };
             if (file.Staged && file.OrigPath != null) args.Add(Lit(file.OrigPath));
             args.Add(Lit(file.Path));
-            r = await Diff(args);
+            // Windows では、共有フォルダの形の名前は作業フォルダに書けず、クローンしただけでステージ済みの削除として一覧に出る。
+            // コミットの差分と同じく、作業フォルダの .gitattributes を探させない
+            bool share = file.Staged && MayBeShare(file) && (await ProbeAsync("rev-parse", "-q", "--verify", "HEAD")).Ok;
+            r = await Diff(args, share ? AttributesFrom("HEAD") : null);
             if (!r.Ok) CommandFinished?.Invoke(GitRunner.Display(args.Prepend("diff").ToArray()), r);
         }
         return r.StdoutBytes;
@@ -597,7 +679,7 @@ public sealed partial class GitRepo
     public async Task<HashSet<string>> GetLfsPathsAsync(IEnumerable<string> paths)
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
-        var list = paths.ToList();
+        var list = paths.Where(p => FullPathOf(p) != null).ToList();   // リポジトリの外を指す名前があると、git はディスクを調べたうえで、全体が失敗する
         if (list.Count == 0) return set;
         var input = System.Text.Encoding.UTF8.GetBytes(string.Join("\0", list) + "\0");
         var r = await RunCoreAsync(new[] { "check-attr", "-z", "--stdin", "filter" }, input, quiet: true);
@@ -642,7 +724,7 @@ public sealed partial class GitRepo
     public async Task<List<string>> ListGitIgnoreFilesAsync()
     {
         var r = await QueryAsync("ls-files", "-z", "-c", "-o", "--exclude-standard", "--", ":(glob)**/.gitignore");
-        return r.Ok ? r.Stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries).Distinct().OrderBy(p => p.Count(c => c == '/')).ThenBy(p => p, StringComparer.OrdinalIgnoreCase).ToList() : new List<string>();
+        return r.Ok ? r.Stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries).Distinct().Where(p => PathInside(Root, p) != null).OrderBy(p => p.Count(c => c == '/')).ThenBy(p => p, StringComparer.OrdinalIgnoreCase).ToList() : new List<string>();
     }
 
     /// <summary>.git の中のファイルのフルパス (git rev-parse --git-path。例: info/exclude)。</summary>
@@ -656,6 +738,21 @@ public sealed partial class GitRepo
     }
 
     /// <summary>
+    /// dir で動かす git に、リポジトリの場所を渡す引数 (いちばん近い .git。サブモジュールの中ならサブモジュールのもの)。
+    /// git に探させると、途中に bare リポジトリの形をしたフォルダがあるときに、それを使ってしまう (<see cref="OpenAsync"/> と同じ理由)。
+    /// 場所を渡すと git は所有者を確かめないので、ルート以外は先に開いてみて、開けなければ null (ほかの利用者が置いたものなど)。
+    /// </summary>
+    private async Task<string[]?> RepositoryArgsAsync(string dir)
+    {
+        for (var d = dir; d != null; d = d == Root ? null : System.IO.Path.GetDirectoryName(d))
+        {
+            var git = System.IO.Path.Combine(d, ".git");
+            if (System.IO.Path.Exists(git)) return d != Root && await OpenAsync(d) == null ? null : new[] { "--git-dir", OperatingSystem.IsWindows() && !WslPath.IsWsl(git) ? git.Replace('\\', '/') : git, "--work-tree", d };
+        }
+        return new[] { "--git-dir", GitDir, "--work-tree", Root };
+    }
+
+    /// <summary>
     /// baseDir (フルパス) から見たパターン 1 つに一致するもの。
     /// Untracked: 無視される未追跡のファイル・フォルダ (無視されたフォルダは "dir/" の 1 件にまとめる)。Tracked: 一致するが追跡中のファイル。
     /// パスは baseDir からの相対パス。
@@ -663,8 +760,9 @@ public sealed partial class GitRepo
     public async Task<(List<string> Untracked, List<string> Tracked)> MatchPatternAsync(string baseDir, string pattern)
     {
         var dir = Directory.Exists(baseDir) ? baseDir : Root;
-        var u = await GitRunner.RunAsync(dir, WithConfig(new[] { "ls-files", "-z", "-o", "-i", "--directory", "--exclude=" + pattern }));
-        var t = await GitRunner.RunAsync(dir, WithConfig(new[] { "ls-files", "-z", "-c", "-i", "--exclude=" + pattern }));
+        if (await RepositoryArgsAsync(dir) is not { } at) return (new(), new());
+        var u = await GitRunner.RunAsync(dir, WithConfig(Concat(at, new[] { "ls-files", "-z", "-o", "-i", "--directory", "--exclude=" + pattern })));
+        var t = await GitRunner.RunAsync(dir, WithConfig(Concat(at, new[] { "ls-files", "-z", "-c", "-i", "--exclude=" + pattern })));
         static List<string> Split(GitResult r) => r.Ok ? r.Stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToList() : new List<string>();
         return (Split(u), Split(t));
     }
@@ -676,7 +774,9 @@ public sealed partial class GitRepo
         var set = new HashSet<string>(StringComparer.Ordinal);
         if (list.Count == 0) return set;
         var input = System.Text.Encoding.UTF8.GetBytes(string.Join("\0", list) + "\0");
-        var r = await GitRunner.RunAsync(Directory.Exists(baseDir) ? baseDir : Root, WithConfig(new[] { "check-ignore", "-z", "--stdin" }), input);
+        var dir = Directory.Exists(baseDir) ? baseDir : Root;
+        if (await RepositoryArgsAsync(dir) is not { } at) return set;
+        var r = await GitRunner.RunAsync(dir, WithConfig(Concat(at, new[] { "check-ignore", "-z", "--stdin" })), input);
         if (r.ExitCode is 0 or 1)
             foreach (var p in r.Stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries)) set.Add(p);
         return set;
@@ -769,7 +869,7 @@ public sealed partial class GitRepo
     /// </summary>
     public async Task<(bool Supported, List<string> Files)> PredictConflictsAsync(string ours, string theirs)
     {
-        var r = await ProbeAsync("merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs);
+        var r = await GitRunner.RunAsync(Root, WithConfig(new[] { "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs }), env: AttributesFrom(ours));
         if (r.ExitCode == 0) return (true, new List<string>());
         if (r.ExitCode != 1) return (false, new List<string>());
         // 1 行目はツリーの ID、続いてコンフリクトしたファイル名 (空行まで)
@@ -804,8 +904,8 @@ public sealed partial class GitRepo
     /// <summary>コミットの変更の量 (追加した行・削除した行)。マージコミットは第 1 親との差。</summary>
     public async Task<(int Added, int Deleted)> ShortStatAsync(string sha)
     {
-        var r = await QueryAsync("diff", "--shortstat", sha + "^1", sha);
-        if (!r.Ok) r = await QueryAsync("show", "--shortstat", "--format=", sha);
+        var r = await RunCoreAsync(new[] { "diff", "--shortstat", sha + "^1", sha }, null, quiet: true, AttributesFrom(sha));
+        if (!r.Ok) r = await RunCoreAsync(new[] { "show", "--shortstat", "--format=", sha }, null, quiet: true, AttributesFrom(sha));
         int Num(string word)
         {
             var m = System.Text.RegularExpressions.Regex.Match(r.Stdout, @"(\d+) " + word);
@@ -826,7 +926,7 @@ public sealed partial class GitRepo
 
     public async Task<int> CountChangedFilesAsync(string from, string to)
     {
-        var r = await QueryAsync("diff", "--name-only", $"{from}...{to}");
+        var r = await RunCoreAsync(new[] { "diff", "--name-only", $"{from}...{to}" }, null, quiet: true, AttributesFrom(from));
         return r.Ok ? r.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length : 0;
     }
 
@@ -1186,7 +1286,7 @@ public sealed partial class GitRepo
         if (untracked != null) others.AddRange(untracked);
         if (others.Count > 0)
         {
-            static byte[] Pathspecs(IEnumerable<string> paths) => System.Text.Encoding.UTF8.GetBytes(string.Join("\0", paths.Distinct().Select(x => ":(literal)" + x)));
+            static byte[] Pathspecs(IEnumerable<string> paths) => System.Text.Encoding.UTF8.GetBytes(string.Join("\0", Lit(paths.Distinct())));
             var paths = await TrackedChangedPathsAsync();
             // ステージ済みの削除は、渡しても一致するものがなく git が止まるので、ステージを外す。
             // 同じ名前のフォルダに置き換えてあれば中のファイルと一致し、外すと逆に取り出せなくなる
@@ -1279,7 +1379,8 @@ public sealed partial class GitRepo
     /// <summary>
     /// パスを、書いてあるとおりの名前として git に渡す。そのまま渡すと [ ] * ? がワイルドカードになり、
     /// 「a[1].txt」の破棄が「a1.txt」まで巻き込む (先頭が : の名前も、特別な指定として読まれる)。
+    /// top: ルートからのパスとして読ませる。ないと、絶対パスの形の名前がリポジトリの中かをディスクで調べる (Windows では共有フォルダに接続する)。
     /// </summary>
-    private static string Lit(string path) => ":(literal)" + path;
+    private static string Lit(string path) => ":(top,literal)" + path;
     private static IEnumerable<string> Lit(IEnumerable<string> paths) => paths.Select(Lit);
 }

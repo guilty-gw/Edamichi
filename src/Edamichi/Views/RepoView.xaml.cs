@@ -3352,7 +3352,7 @@ public partial class RepoView : UserControl
         await RunOp(L("リモートブランチを削除"), () => Repo.DeleteRemoteBranchAsync(b.Remote!, b.ShortName));
     }
 
-    private void OnExplorer(object sender, RoutedEventArgs e) => StartProcess("explorer.exe", Repo.Root);
+    private void OnExplorer(object sender, RoutedEventArgs e) => StartProcess(ToolPath.Explorer, Repo.Root);
 
     private void OnTerminal(object sender, RoutedEventArgs e)
     {
@@ -3364,7 +3364,7 @@ public partial class RepoView : UserControl
         }
         try
         {
-            Process.Start(new ProcessStartInfo("powershell.exe", "-NoExit") { WorkingDirectory = Repo.Root, UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(ToolPath.PowerShell, "-NoExit") { WorkingDirectory = Repo.Root, UseShellExecute = true });
         }
         catch (Exception ex) { MessageDialog.Show(Owner, L("ターミナル"), ex.Message); }
     }
@@ -3593,13 +3593,14 @@ public partial class RepoView : UserControl
     private string DefaultRemote() =>
         _refs.RemoteNames.Contains("origin") ? "origin" : _refs.RemoteNames.FirstOrDefault() ?? "origin";
 
-    private string FullPath(string rel) => Path.Combine(Repo.Root, rel.Replace('/', '\\'));
+    // Linux で付けた名前には、Windows では共有フォルダなどを指すものがある (\\server\share\x)。ファイルではないルートを返して、ないものとして扱う
+    private string FullPath(string rel) => GitRepo.PathInside(Repo.Root, rel) ?? Repo.Root;
 
     private void RevealInExplorer(string rel)
     {
         var p = FullPath(rel);
-        if (File.Exists(p)) StartProcess("explorer.exe", $"/select,\"{p}\"");
-        else StartProcess("explorer.exe", Path.GetDirectoryName(p) ?? Repo.Root);
+        if (File.Exists(p)) StartProcess(ToolPath.Explorer, $"/select,\"{p}\"");
+        else StartProcess(ToolPath.Explorer, Path.GetDirectoryName(p) ?? Repo.Root);
     }
 
     private void OpenFile(string rel)
